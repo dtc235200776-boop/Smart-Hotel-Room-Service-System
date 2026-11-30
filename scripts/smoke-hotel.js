@@ -46,12 +46,13 @@ async function run() {
       assert.equal(response.status, status, `${options?.method || 'GET'} ${url} · ${JSON.stringify(response.data)}`);
       return response.data;
     }
-    async function startRender(passwordValues) {
+    async function startRender(passwordValues, bankEnv = {}) {
       const passwordEnv = Object.fromEntries(passwordKeys.map((key, index) => [key, passwordValues[index] || '']));
       server = spawn(process.execPath, ['server.js'], {
         cwd: workspace,
         env: { ...process.env, ...passwordEnv, PORT: String(port), RENDER: 'true', RENDER_EXTERNAL_URL: renderUrl,
-          NODE_ENV: 'production', HOTEL_AI_ENDPOINT: '', HOTEL_BANK_ID: '' },
+          NODE_ENV: 'production', HOTEL_AI_ENDPOINT: '', HOTEL_BANK_ID: '', HOTEL_BANK_ACCOUNT: '', HOTEL_BANK_NAME: '',
+          ...bankEnv },
         windowsHide: true, stdio: ['ignore', 'ignore', 'inherit']
       });
       for (let attempt = 0; attempt < 30; attempt++) {
@@ -62,14 +63,26 @@ async function run() {
       assert.fail('Server did not start');
     }
 
+    async function stopServer() {
+      const exited = once(server, 'exit');
+      server.kill();
+      await exited;
+    }
+
     const signIn = (role, password) => ({ method: 'POST', body: { role, username: roles[role], password } });
     await startRender([]);
     await expected('/api/login', signIn('manager', '123456'), 503);
-    const stopped = once(server, 'exit');
-    server.kill();
-    await stopped;
-
+    await stopServer();
     await startRender(Object.values(passwords));
+    const withoutBank = await request('/api/login', signIn('receptionist', passwords.receptionist));
+    assert.equal(withoutBank.status, 200);
+    const withoutBankCookie = withoutBank.setCookie.split(';')[0];
+    assert.deepEqual(await expected('/api/payment-info', { cookie: withoutBankCookie }), { bank: null });
+    await stopServer();
+
+    await startRender(Object.values(passwords), {
+      HOTEL_BANK_ID: '970415', HOTEL_BANK_ACCOUNT: '0000000000000', HOTEL_BANK_NAME: 'TAI KHOAN MAU'
+    });
     assert.deepEqual(await expected('/api/network'), {
       address: 'golden-haven-smoke.example.invalid', addresses: [], url: `${renderUrl}/khach-hang.html`
     });
@@ -84,6 +97,11 @@ async function run() {
       loggedIn[role] = login.setCookie.split(';')[0];
     }
     const { receptionist, cashier, kitchen, housekeeping, manager } = loggedIn;
+    await expected('/api/payment-info', {}, 401);
+    await expected('/api/payment-info', { cookie: kitchen }, 403);
+    assert.deepEqual(await expected('/api/payment-info', { cookie: receptionist }), {
+      bank: { bankId: '970415', account: '0000000000000', accountName: 'TAI KHOAN MAU' }
+    });
     const today = hotelDay();
     const tomorrow = hotelDay(new Date(Date.now() + 86400000));
     const booking = (index, roomType, guests = 2) => request('/api/reservations', {
@@ -97,13 +115,23 @@ async function run() {
     assert.equal(new Set(catalog.map(room => room.image)).size, 3);
     assert.equal((await booking(6, 'standard', 3)).status, 400);
     assert.equal((await booking(7, 'deluxe', 4)).status, 400);
-    assert.equal((await booking(8, 'suite', 4)).status, 201);
+    const suiteBooking = await booking(8, 'suite', 4);
+    assert.equal(suiteBooking.status, 201);
+    const suiteReservation = suiteBooking.data.reservation;
     const deluxe = await Promise.all(Array.from({ length: 5 }, (_, index) => booking(index, 'deluxe')));
     const accepted = deluxe.filter(result => result.status === 201);
     assert.equal(accepted.length, 4);
     assert.equal(deluxe.filter(result => result.status === 409).length, 1);
     assert.equal((await booking(5, 'standard')).status, 201);
     const [first, second] = accepted.map(result => result.data.reservation);
+    const bookingPath = reservation => `/api/reservations/${reservation.id}`;
+    const accessService = (reservation, pin, status = 200) => expected(`${bookingPath(reservation)}/service-access`, {
+      method: 'POST', body: { pin }
+    }, status);
+    const beforeCheckIn = (await expected(bookingPath(first))).reservation;
+    assert.equal(beforeCheckIn.serviceAccessAvailable, false);
+    assert.equal(beforeCheckIn.serviceUrl, undefined);
+    await accessService(first, '0000', 409);
     const receive = (reservation, roomNumber) => request(`/api/reservations/${reservation.id}/check-in`, {
       method: 'POST', cookie: receptionist, body: { roomNumber }
     });
@@ -115,7 +143,24 @@ async function run() {
     assert.equal(alternate.status, 200);
     const guests = [winner, alternate.data.room];
     assert.ok(guests.every(room => room.checkedInAt && room.stayToken));
-    const guestRoom = await expected(`/api/room-auth?room=${guests[0].number}&token=${guests[0].stayToken}`);
+    const winnerBooking = [first, second].find(row => row.id === winner.reservationId);
+    const checkedIn = (await expected(bookingPath(winnerBooking))).reservation;
+    assert.equal(checkedIn.serviceAccessAvailable, true);
+    assert.equal(checkedIn.serviceUrl, undefined);
+    assert.equal(checkedIn.roomNumber, undefined);
+    await accessService(winnerBooking, '', 400);
+    const otherBooking = [first, second].find(row => row.id === alternate.data.room.reservationId);
+    for (let attempt = 0; attempt < 5; attempt++) await accessService(otherBooking, '0000', 403);
+    await expected(`/api/room-auth?room=${alternate.data.room.number}&pin=0000`, {}, 403);
+    await accessService(otherBooking, alternate.data.room.pin, 429);
+    await expected(`/api/room-auth?room=${alternate.data.room.number}&token=${alternate.data.room.stayToken}`);
+    await accessService(otherBooking, alternate.data.room.pin);
+    const { serviceUrl } = await accessService(winnerBooking, winner.pin);
+    const serviceLink = new URL(serviceUrl, base);
+    assert.equal(serviceLink.pathname, '/khach-hang.html');
+    assert.equal(serviceLink.searchParams.get('room'), String(winner.number));
+    assert.equal(serviceLink.searchParams.get('token'), winner.stayToken);
+    const guestRoom = await expected(`/api/room-auth${serviceLink.search}`);
     assert.equal(guestRoom.profile.type, 'deluxe');
     assert.equal(guestRoom.profile.maxGuests, 3);
 
@@ -165,11 +210,49 @@ async function run() {
       assert.equal(result.room.status, 'cleaning');
       assert.ok(result.receipt.checkedOutAt && result.receipt.paidAt);
       await expected(ordersLink(room, room.stayToken), {}, 403);
+      const reservation = [first, second].find(row => row.id === room.reservationId);
+      const completed = (await expected(bookingPath(reservation))).reservation;
+      assert.equal(completed.serviceAccessAvailable, false);
+      assert.equal(completed.serviceUrl, undefined);
+      await accessService(reservation, room.pin, 409);
       await expected(`/api/rooms/${room.number}`, { method: 'PATCH', cookie: housekeeping, body: { action: 'cleaned' } });
     }
     const history = await expected('/api/folios', { cookie: manager });
     assert.equal(history.receipts.length, 2);
     assert.equal(history.active.length, 0);
+
+    const suiteCheckIn = await receive(suiteReservation, 109);
+    assert.equal(suiteCheckIn.status, 200);
+    const suite = suiteCheckIn.data.room;
+    const suiteService = await accessService(suiteReservation, suite.pin);
+    const suiteToken = new URL(suiteService.serviceUrl, base).searchParams.get('token');
+    await expected('/api/inventory/beef', { method: 'PATCH', cookie: manager, body: { quantity: 4 } });
+    const suiteOrder = (await expected('/api/orders', {
+      method: 'POST', body: { table: 'Phòng 109', token: suiteToken, items: [{ id: 11, qty: 2 }, { id: 6, qty: 1 }] }
+    }, 201)).order;
+    await finish(suiteOrder, 'dining', kitchen);
+    await finish(suiteOrder, 'housekeeping', housekeeping);
+    await expected(`/api/orders/${suiteOrder.id}/pay`, { method: 'POST', cookie: cashier, body: {} });
+    const due = await expected(billPath(suite), { cookie: receptionist });
+    assert.equal(due.servicesPaid, 343000);
+    assert.equal(due.grandTotal, 1543000);
+    assert.equal(due.amountDue, 1200000);
+    assert.equal(due.id, undefined);
+    const checkout = (amount, settleAll = true) => ({
+      method: 'PATCH', cookie: receptionist, body: {
+        action: 'check_out', stayId: due.stayId, settleAll, expectedAmount: amount, paymentMethod: 'transfer'
+      }
+    });
+    await expected('/api/rooms/109', checkout(due.amountDue, false), 409);
+    await expected('/api/rooms/109', checkout(due.grandTotal), 409);
+    const transferred = await expected('/api/rooms/109', checkout(due.amountDue));
+    assert.equal(transferred.receipt.paymentMethod, 'transfer');
+    assert.equal(transferred.receipt.amountReceived, 1200000);
+    assert.equal(transferred.receipt.servicesPaid, 343000);
+    assert.equal(transferred.room.status, 'cleaning');
+    await accessService(suiteReservation, suite.pin, 409);
+    await expected(ordersLink(suite, suiteToken), {}, 403);
+
     const ask = (question, conversation) => expected('/api/assistant', { method: 'POST', body: { question, conversation } });
     const greeting = await ask('trợ lý có ở đây ko');
     assert.match(greeting.text, /Mình đây/);
@@ -190,12 +273,11 @@ async function run() {
     assert.doesNotMatch(dishes.text, /phòng trống/);
     const unknown = await ask('kích thước sao hỏa');
     assert.match(unknown.text, /chưa hiểu/);
-    assert.deepEqual((await expected('/api/payment-info')).bank, null);
     const logout = await request('/api/logout', { method: 'POST', cookie: manager });
     assert.equal(logout.status, 204);
     assert.match(logout.setCookie, /Max-Age=0; Secure\b/);
     assert.equal((await expected('/api/session', { cookie: manager })).staff, false);
-    console.log('PASS: Render login configuration and HTTPS QR, room profiles and capacity, concurrent reservations and stock, role access, receipts, checkout, and chat follow-ups.');
+    console.log('PASS: Render login, booking PIN and stay expiry, room capacity, stock conflicts, roles, VietQR configuration, prior payments, transfer checkout, cash receipts, and chat follow-ups.');
   } finally {
     if (server && server.exitCode === null) {
       const exited = once(server, 'exit');

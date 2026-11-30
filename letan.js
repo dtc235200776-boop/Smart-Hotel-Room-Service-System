@@ -9,6 +9,7 @@ const money = value => `${Number(value || 0).toLocaleString('vi-VN')}đ`;
 let receptionOrders = [];
 let roomsList = [];
 let currentFolioData = null;
+let checkoutSubmitting = false;
 
 // ==========================================================================
 // 1. Quản lý Hóa đơn Dịch vụ phòng chờ thu
@@ -129,7 +130,7 @@ async function roomAction(number, action) {
 }
 
 // Mở Hóa đơn Quyết toán Tổng hợp khi Check-out
-function showCheckoutFolio(data) {
+function showCheckoutFolio(data, method = 'cash') {
   currentFolioData = data;
   const target = document.getElementById('checkoutFolioDetails');
   const reference = data.id ? ` · ${HotelFolio.safe(data.id)}` : '';
@@ -138,18 +139,24 @@ function showCheckoutFolio(data) {
     ${HotelFolio.detail(data)}
     ${data.id ? '' : `<label class="folio-method">Phương thức thanh toán
       <select id="checkoutPaymentMethod">${HotelFolio.options()}</select>
-    </label>`}
+    </label>
+    <section class="checkout-transfer" id="checkoutTransfer" aria-label="VietQR chuyển khoản" hidden>
+      <p role="status"></p>
+      <div class="checkout-transfer-details" hidden>
+        <img alt="VietQR quyết toán phòng" referrerpolicy="no-referrer" width="168" height="199">
+        <dl>
+          <dt>Người nhận</dt><dd data-transfer-bank></dd>
+          <dt>Số tiền cần thu</dt><dd data-transfer-amount></dd>
+          <dt>Nội dung chuyển khoản</dt><dd data-transfer-memo></dd>
+        </dl>
+      </div>
+    </section>`}
   `;
-  if (!data.id && data.amountDue > 0 && data.canCheckOut) {
-    const payment = document.createElement('button');
-    payment.type = 'button';
-    payment.className = 'receipt-button requires-vietqr';
-    payment.textContent = 'Mở VietQR thanh toán';
-    payment.addEventListener('click', () => openVietQrModal({
-      title: `Thanh toán phòng ${data.room.number}`, amount: data.amountDue,
-      description: `THANHTOAN PHONG ${data.room.number}`
-    }));
-    target.append(payment);
+  const paymentMethod = target.querySelector('#checkoutPaymentMethod');
+  if (paymentMethod) {
+    paymentMethod.value = method;
+    paymentMethod.addEventListener('change', () => showCheckoutTransfer(data, paymentMethod));
+    if (method === 'transfer') showCheckoutTransfer(data, paymentMethod);
   }
   const confirmButton = document.getElementById('confirmSettleCheckoutBtn');
   confirmButton.hidden = Boolean(data.checkedOutAt);
@@ -160,6 +167,75 @@ function showCheckoutFolio(data) {
   print.textContent = data.id ? 'In hóa đơn / Lưu PDF' : 'In phiếu tạm tính';
 }
 
+async function showCheckoutTransfer(data, method) {
+  const panel = document.getElementById('checkoutTransfer');
+  const image = panel.querySelector('img');
+  const details = panel.querySelector('.checkout-transfer-details');
+  const status = panel.querySelector('p');
+  panel.hidden = method.value !== 'transfer' || data.amountDue <= 0;
+  details.hidden = true;
+  image.removeAttribute('src');
+  if (panel.hidden) return;
+  if (!data.canCheckOut) {
+    status.textContent = 'Hoàn tất dịch vụ đang phục vụ trước khi tạo VietQR.';
+    return;
+  }
+  status.textContent = 'Đang kiểm tra số tiền cần thu…';
+  const stillTransfer = () => currentFolioData === data && method.value === 'transfer' && !panel.hidden;
+  try {
+    if (!await refreshCheckoutTransfer(data) || !stillTransfer()) return;
+    const memo = `GH ${data.stayId.replaceAll('-', '').toUpperCase()}`;
+    const qr = await HotelPayment.getQr(data.amountDue, memo);
+    if (!stillTransfer()) return;
+    if (!qr) {
+      status.textContent = 'VietQR chưa sẵn sàng. Kiểm tra HOTEL_BANK_ID, HOTEL_BANK_ACCOUNT và HOTEL_BANK_NAME trong cấu hình máy chủ.';
+      return;
+    }
+    panel.querySelector('[data-transfer-bank]').textContent = qr.bankLabel;
+    panel.querySelector('[data-transfer-amount]').textContent = money(data.amountDue);
+    panel.querySelector('[data-transfer-memo]').textContent = qr.memo;
+    const awaitingPayment = 'Đang chờ thanh toán. Kiểm tra tiền đã vào tài khoản trước khi xác nhận đã thu.';
+    status.textContent = awaitingPayment;
+    image.hidden = false;
+    image.onerror = () => {
+      if (!stillTransfer()) return;
+      image.hidden = true;
+      status.textContent = `Không tải được ảnh VietQR. ${awaitingPayment}`;
+    };
+    image.src = qr.url;
+    details.hidden = false;
+  } catch (error) {
+    if (stillTransfer()) status.textContent = error.message;
+  }
+}
+
+async function readCheckoutFolio(url) {
+  const response = await fetch(url, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(5000) });
+  const data = await response.json();
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(data.error || 'Không tải được phiếu quyết toán.');
+  return data;
+}
+
+async function refreshCheckoutTransfer(data = currentFolioData) {
+  const method = document.getElementById('checkoutPaymentMethod');
+  if (!data || data.id || method?.value !== 'transfer' || checkoutSubmitting) return false;
+  const latest = await readCheckoutFolio(`/api/rooms/${data.room.number}/bill`);
+  if (currentFolioData !== data || method.value !== 'transfer' || checkoutSubmitting) return false;
+  if (!latest || latest.stayId !== data.stayId) {
+    currentFolioData = null;
+    document.getElementById('checkoutFolioDetails').textContent = 'Lượt lưu trú đã thay đổi. Mở lại phiếu quyết toán.';
+    document.getElementById('confirmSettleCheckoutBtn').disabled = true;
+    document.getElementById('printCheckoutFolioBtn').disabled = true;
+    return false;
+  }
+  if (latest.id || latest.amountDue !== data.amountDue || latest.canCheckOut !== data.canCheckOut) {
+    showCheckoutFolio(latest, 'transfer');
+    return false;
+  }
+  return true;
+}
+
 async function openCheckoutFolio(roomNumber, receiptId = '') {
   currentFolioData = null;
   document.getElementById('checkoutFolioBackdrop').hidden = false;
@@ -167,15 +243,16 @@ async function openCheckoutFolio(roomNumber, receiptId = '') {
   document.getElementById('printCheckoutFolioBtn').disabled = true;
   const target = document.getElementById('checkoutFolioDetails');
   target.textContent = 'Đang tải phiếu quyết toán…';
+  const loading = target.firstChild;
 
   try {
     const url = receiptId ? `/api/folios/${encodeURIComponent(receiptId)}` : `/api/rooms/${roomNumber}/bill`;
-    const res = await fetch(url, { credentials: 'include', cache: 'no-store' });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Không tải được phiếu quyết toán.');
+    const data = await readCheckoutFolio(url);
+    if (!loading.isConnected || document.getElementById('checkoutFolioBackdrop').hidden) return;
+    if (!data) throw new Error('Không tìm thấy phiếu quyết toán.');
     showCheckoutFolio(data);
   } catch (error) {
-    target.textContent = error.message;
+    if (loading.isConnected) target.textContent = error.message;
   }
 }
 
@@ -329,29 +406,33 @@ checkinForm?.addEventListener('submit', async event => {
 document.getElementById('confirmSettleCheckoutBtn')?.addEventListener('click', async event => {
   const data = currentFolioData;
   if (!data) return;
+  const paymentMethod = document.getElementById('checkoutPaymentMethod')?.value;
   const confirmation = data.id
     ? `Xác nhận khách đã trả Phòng ${data.room.number}?`
     : `Xác nhận đã thu ${HotelFolio.money(data.amountDue)} và khách đã trả Phòng ${data.room.number}?`;
   if (!confirm(confirmation)) return;
   const button = event.currentTarget;
   button.disabled = true;
+  checkoutSubmitting = true;
   try {
     const response = await fetch(`/api/rooms/${data.room.number}`, {
       method: 'PATCH', credentials: 'include', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         action: 'check_out', stayId: data.stayId, settleAll: !data.id, expectedAmount: data.amountDue,
-        paymentMethod: document.getElementById('checkoutPaymentMethod')?.value
+        paymentMethod
       })
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'Không thể trả phòng.');
-    showCheckoutFolio(result.receipt);
+    if (currentFolioData === data) showCheckoutFolio(result.receipt);
     await loadReceptionOrders();
     await loadRooms();
     await loadReservations();
   } catch (error) {
-    await openCheckoutFolio(data.room.number);
+    if (currentFolioData === data) await openCheckoutFolio(data.room.number);
     alert(error.message);
+  } finally {
+    checkoutSubmitting = false;
   }
 });
 
@@ -773,6 +854,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     await loadReceptionOrders();
     await loadRooms();
     await loadReservations();
+    await refreshCheckoutTransfer().catch(() => {});
   }, 12000);
 
   const room = new URLSearchParams(location.search).get('room');

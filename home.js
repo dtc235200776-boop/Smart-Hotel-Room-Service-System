@@ -6,6 +6,7 @@ const staffPortalReturn = document.getElementById('staffPortalReturn');
 const bookingDateTime = new Intl.DateTimeFormat('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', dateStyle: 'short', timeStyle: 'medium' });
 const bookingDay = value => String(value || '').split('-').reverse().join('/');
 const bookingTime = value => value && Number.isFinite(Date.parse(value)) ? bookingDateTime.format(new Date(value)) : 'Chưa ghi nhận';
+let bookingRefresh;
 fetch('/api/session', { credentials: 'include', cache: 'no-store' })
   .then(response => response.ok ? response.json() : { staff: false })
   .then(session => { if (staffPortalReturn) staffPortalReturn.hidden = !session.staff; })
@@ -107,6 +108,7 @@ roomTypeSelect.addEventListener('change', () => {
 updateAvailability();
 form.addEventListener('submit', async event => {
   event.preventDefault();
+  clearInterval(bookingRefresh);
   const button = form.querySelector('button[type="submit"]');
   button.disabled = true; button.textContent = 'Đang gửi…'; resultBox.hidden = false; resultBox.textContent = 'Đang kiểm tra phòng và gửi yêu cầu tới tiếp tân…';
   const fields = new FormData(form);
@@ -132,19 +134,28 @@ const bookingId = new URLSearchParams(location.search).get('booking');
 if (bookingId) {
   resultBox.hidden = false;
   resultBox.textContent = `Đang tra cứu đặt phòng ${bookingId}…`;
-  fetch(`/api/reservations/${encodeURIComponent(bookingId)}`)
-    .then(async response => { const data = await response.json(); if (!response.ok) throw new Error(data.error || 'Không tìm thấy đặt phòng.'); return data.reservation; })
+  const loading = resultBox.firstChild;
+  readBooking(bookingId)
     .then(async reservation => {
+      if (!loading.isConnected) return;
       await showBookingResult(reservation);
       resultBox.scrollIntoView({ behavior: 'smooth', block: 'center' });
     })
-    .catch(error => { resultBox.textContent = error.message; });
+    .catch(error => { if (loading.isConnected) resultBox.textContent = error.message; });
+}
+
+async function readBooking(id) {
+  const response = await fetch(`/api/reservations/${encodeURIComponent(id)}`, { signal: AbortSignal.timeout(5000) });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || 'Không tìm thấy đặt phòng.');
+  return data.reservation;
 }
 
 async function showBookingResult(reservation, wasSubmitted = false) {
+  clearInterval(bookingRefresh);
   const id = escapeBookingText(reservation.id);
   const status = escapeBookingText(reservation.statusLabel || 'Đang chờ xác nhận');
-  const confirmation = wasSubmitted
+  const confirmation = wasSubmitted && reservation.phone
     ? `<p>Lễ tân sẽ liên hệ qua số ${escapeBookingText(reservation.phone)} để xác nhận.</p>`
     : '';
   resultBox.innerHTML = `<div class="booking-success">
@@ -158,7 +169,7 @@ async function showBookingResult(reservation, wasSubmitted = false) {
         <p>Trả thực tế: ${bookingTime(reservation.checkedOutAt)}</p>
       </div>
       ${confirmation}
-      <p>Dùng mã này để xem trạng thái đặt phòng hoặc đưa lễ tân khi nhận phòng. QR để gọi dịch vụ sẽ được cấp sau khi nhận phòng.</p>
+      <p>Dùng QR đặt phòng để xem trạng thái hoặc đưa lễ tân khi nhận phòng.</p>
       <p id="bookingQrNetworkNote"></p>
       ${wasSubmitted ? '<p><a id="bookingStatusLink" hidden>Mở link tra cứu</a></p>' : ''}
     </div>
@@ -166,9 +177,48 @@ async function showBookingResult(reservation, wasSubmitted = false) {
       <img alt="QR đặt phòng ${id}" width="192" height="192">
       <a class="button-wood" download="${id}.png">Tải QR đặt phòng</a>
     </div>
-  </div>`;
+  </div>
+  <section class="booking-service" aria-label="Dịch vụ phòng">
+    <h3>Dịch vụ phòng</h3>
+    ${reservation.serviceAccessAvailable ? `
+      <form class="booking-service-form">
+        <label>PIN 4 số do lễ tân cung cấp
+          <input name="pin" type="password" inputmode="numeric" pattern="[0-9]{4}" minlength="4" maxlength="4" autocomplete="off" required>
+        </label>
+        <button class="button-wood" type="submit">Xác minh</button>
+      </form>
+      <p class="booking-service-status" role="status"></p>
+      <div class="booking-service-access" hidden>
+        <a class="button-wood" href="">Mở dịch vụ phòng</a>
+        <img alt="QR dịch vụ phòng" width="160" height="160" hidden>
+        <p class="booking-service-qr-note" hidden>Quét bằng điện thoại để mở dịch vụ phòng.</p>
+      </div>
+    ` : `<p>${reservation.checkedOutAt
+      ? 'Lượt lưu trú đã kết thúc.'
+      : 'Dịch vụ mở sau khi lễ tân làm thủ tục nhận phòng và cấp PIN.'}</p>`}
+  </section>`;
+
+  const bookingCard = resultBox.firstElementChild;
+  const service = resultBox.querySelector('.booking-service');
+  service.querySelector('form')?.addEventListener('submit', event => verifyBookingService(event, reservation.id, service));
+  if (['pending', 'confirmed', 'checked_in'].includes(String(reservation.status).toLowerCase())) {
+    bookingRefresh = setInterval(async () => {
+      if (document.hidden || !bookingCard.isConnected) return;
+      try {
+        const latest = await readBooking(reservation.id);
+        if (!bookingCard.isConnected) return;
+        if (latest.status !== reservation.status ||
+            Boolean(latest.serviceAccessAvailable) !== Boolean(reservation.serviceAccessAvailable)) {
+          await showBookingResult({ ...reservation, ...latest }, wasSubmitted);
+        }
+      } catch (_) {
+        // Giữ thông tin đang hiển thị đến lần cập nhật tiếp theo.
+      }
+    }, 10000);
+  }
 
   const { url } = await getHotelQrAddress('/home.html');
+  if (!bookingCard.isConnected) return;
   url.searchParams.set('booking', reservation.id);
   const note = resultBox.querySelector('#bookingQrNetworkNote');
   if (isLocalQrHost(url.hostname)) {
@@ -193,6 +243,46 @@ async function showBookingResult(reservation, wasSubmitted = false) {
     const message = document.createElement('p');
     message.textContent = 'Chưa tạo được hình QR. Bạn vẫn có thể cung cấp mã đặt phòng ở trên cho lễ tân.';
     note.after(message);
+  }
+}
+
+async function verifyBookingService(event, bookingId, section) {
+  event.preventDefault();
+  const verification = event.currentTarget;
+  const button = verification.querySelector('button');
+  const status = section.querySelector('.booking-service-status');
+  button.disabled = true;
+  status.textContent = 'Đang xác minh…';
+  try {
+    const response = await fetch(`/api/reservations/${encodeURIComponent(bookingId)}/service-access`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: verification.elements.pin.value })
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Chưa xác minh được lượt lưu trú.');
+    if (!section.isConnected) return;
+    const access = section.querySelector('.booking-service-access');
+    access.querySelector('a').href = data.serviceUrl;
+    verification.reset();
+    verification.hidden = true;
+    access.hidden = false;
+    status.textContent = '';
+    const { url } = await getHotelQrAddress(data.serviceUrl);
+    try {
+      const image = access.querySelector('img');
+      image.src = createHotelQrImage(url.href);
+      image.hidden = false;
+      const note = access.querySelector('.booking-service-qr-note');
+      if (isLocalQrHost(url.hostname)) note.textContent = 'Mở trang bằng địa chỉ IP mạng nội bộ để quét từ điện thoại.';
+      note.hidden = false;
+    } catch (_) {
+      status.textContent = 'Chưa tạo được QR. Bạn có thể bấm Mở dịch vụ phòng.';
+    }
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
   }
 }
 

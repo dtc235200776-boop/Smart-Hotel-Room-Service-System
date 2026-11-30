@@ -952,6 +952,14 @@ body[data-service-view="housekeeping"] #drinkSection, body[data-service-view="di
 .booking-success { display:flex; align-items:center; justify-content:space-between; gap:20px; }.booking-success p { margin:8px 0 0; line-height:1.6; }.booking-qr { display:grid; justify-items:center; gap:8px; flex:0 0 150px; }.booking-qr img { width:120px; height:120px; padding:5px; border:1px solid #e4d7c5; border-radius:8px; background:white; }.booking-qr .button-wood { padding:9px 12px; font-size:10px; }
 .booking-qr { flex-basis: 192px; }
 .booking-qr[hidden] { display: none; }
+.booking-service { margin-top:16px; padding-top:14px; border-top:1px solid #d8c5a8; }
+.booking-service h3 { margin:0 0 8px; font-size:16px; }
+.booking-service-form,.booking-service-access { display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
+.booking-service-form label { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.booking-service-form input { width:86px; padding:8px; border:1px solid #d8c5a8; border-radius:6px; font:inherit; }
+.booking-service-access img { width:160px; height:160px; border:1px solid #e4d7c5; border-radius:8px; background:white; }
+.booking-service [hidden],.booking-service-status:empty { display:none; }
+.booking-service-status { margin:8px 0 0; }
 .booking-qr img { width:192px; height:192px; image-rendering:pixelated; }
 #bookingQrNetworkNote { overflow-wrap:anywhere; }
 #bookingQrNetworkNote:empty { display:none; }

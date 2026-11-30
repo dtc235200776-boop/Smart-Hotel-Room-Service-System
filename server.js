@@ -215,6 +215,32 @@ function roomAccessMatches(room, token, pin = '') {
       (pin && room.pin && String(pin) === room.pin));
 }
 
+function verifyRoomAccess(req, room, { token = '', pin = '' }) {
+  const failureKey = `${req.socket.remoteAddress}:${room.number}`;
+  const now = Date.now();
+  for (const [key, failure] of pinFailures) if (failure.until <= now) pinFailures.delete(key);
+  const failure = pinFailures.get(failureKey);
+  if (pin && failure?.count >= 6 && !roomAccessMatches(room, token)) {
+    return { status: 429, error: 'Đã nhập sai nhiều lần. Quét lại QR hoặc liên hệ lễ tân.' };
+  }
+  if (roomAccessMatches(room, token, pin)) {
+    pinFailures.delete(failureKey);
+    return null;
+  }
+  if (pin) pinFailures.set(failureKey, { count: (failure?.count || 0) + 1, until: failure?.until || now + 5 * 60000 });
+  return { status: 403, error: 'Mã xác thực phòng (Token/PIN) không chính xác.' };
+}
+
+function activeReservationRoom(store, reservation) {
+  if (String(reservation.status).toLowerCase() !== 'checked_in') return undefined;
+  return store.rooms.find(room => room.status === 'occupied' && room.stayId && room.stayToken &&
+    room.reservationId === reservation.id);
+}
+
+function roomServiceUrl(room) {
+  return `/khach-hang.html?${new URLSearchParams({ room: room.number, token: room.stayToken })}`;
+}
+
 function stockRequirements(items) {
   const required = new Map();
   for (const item of items) {
@@ -251,7 +277,7 @@ function beginStay(room, guestName, guestPhone, plannedCheckout, reservation, no
   });
   if (reservation) {
     Object.assign(reservation, { status: 'CHECKED_IN', roomNumber: room.number, checkedInAt, updatedAt: checkedInAt });
-    reservation.serviceUrl = `/khach-hang.html?room=${room.number}&token=${room.stayToken}`;
+    delete reservation.serviceUrl;
   }
 }
 function availableRooms(store, checkIn, checkOut, roomType, excludedBooking) {
@@ -339,10 +365,12 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/menu') return sendJson(res, 200, { items: publicMenu(readStore()) });
     if (req.method === 'GET' && url.pathname === '/api/room-types') return sendJson(res, 200, { types: Object.values(ROOM_CONFIGS) });
     if (req.method === 'GET' && url.pathname === '/api/payment-info') {
+      const role = getRole(req);
+      if (!canAccess(role, ['receptionist', 'cashier'])) return sendJson(res, role ? 403 : 401, { error: 'Cần quyền xem thông tin thanh toán.' });
       const bankId = String(process.env.HOTEL_BANK_ID || '').trim();
       const account = String(process.env.HOTEL_BANK_ACCOUNT || '').trim();
       const accountName = String(process.env.HOTEL_BANK_NAME || '').trim();
-      const bank = /^[A-Z0-9]{2,16}$/i.test(bankId) && /^\d{6,25}$/.test(account) && accountName
+      const bank = /^[A-Z0-9]{2,16}$/i.test(bankId) && /^[A-Z0-9]{1,19}$/i.test(account) && accountName
         ? { bankId, account, accountName } : null;
       return sendJson(res, 200, { bank });
     }
@@ -393,26 +421,16 @@ const server = http.createServer(async (req, res) => {
       if (!room) return sendJson(res, 404, { valid: false, error: 'Không tìm thấy phòng trong hệ thống.' });
       if (room.status !== 'occupied') return sendJson(res, 409, { valid: false, error: 'Phòng hiện chưa nhận khách hoặc đang chờ buồng phòng dọn dẹp.' });
 
-      const failureKey = `${req.socket.remoteAddress}:${roomNumber}`;
-      const now = Date.now();
-      for (const [key, failure] of pinFailures) if (failure.until <= now) pinFailures.delete(key);
-      const failure = pinFailures.get(failureKey);
-      if (pin && failure?.count >= 6 && !roomAccessMatches(room, token)) {
-        return sendJson(res, 429, { valid: false, error: 'Đã nhập sai nhiều lần. Quét lại QR hoặc liên hệ lễ tân.' });
-      }
-      if (roomAccessMatches(room, token, pin)) {
-        pinFailures.delete(failureKey);
-        return sendJson(res, 200, {
-          valid: true,
-          room: room.number,
-          guestName: room.guestName,
-          typeLabel: room.typeLabel || 'Phòng tiêu chuẩn',
-          profile: ROOM_CONFIGS[room.type] || getRoomDefaults(room.number),
-          token: room.stayToken
-        });
-      }
-      if (pin) pinFailures.set(failureKey, { count: (failure?.count || 0) + 1, until: failure?.until || now + 5 * 60000 });
-      return sendJson(res, 403, { valid: false, error: 'Mã xác thực phòng (Token/PIN) không chính xác.' });
+      const failure = verifyRoomAccess(req, room, { token, pin });
+      if (failure) return sendJson(res, failure.status, { valid: false, error: failure.error });
+      return sendJson(res, 200, {
+        valid: true,
+        room: room.number,
+        guestName: room.guestName,
+        typeLabel: room.typeLabel || 'Phòng tiêu chuẩn',
+        profile: ROOM_CONFIGS[room.type] || getRoomDefaults(room.number),
+        token: room.stayToken
+      });
     }
     if (req.method === 'POST' && url.pathname === '/api/orders') {
       const body = await readBody(req); const table = String(body.table || '').trim();
@@ -555,7 +573,10 @@ const server = http.createServer(async (req, res) => {
         const checkedOutAt = now.toISOString();
         receipt.checkedOutAt = checkedOutAt;
         const reservation = store.reservations.find(row => row.id === room.reservationId);
-        if (reservation) Object.assign(reservation, { status: 'completed', checkedOutAt, updatedAt: checkedOutAt, receiptId: receipt.id });
+        if (reservation) {
+          Object.assign(reservation, { status: 'completed', checkedOutAt, updatedAt: checkedOutAt, receiptId: receipt.id });
+          delete reservation.serviceUrl;
+        }
         Object.assign(room, {
           status: 'cleaning', lastGuestName: room.guestName, lastCheckOut: checkedOutAt, lastReceiptId: receipt.id,
           reservationId: '', guestName: '', guestPhone: '', guests: 0, checkIn: '', plannedCheckout: '',
@@ -661,15 +682,38 @@ const server = http.createServer(async (req, res) => {
     }
     const reservationRoute = url.pathname.match(/^\/api\/reservations\/([^/]+)$/);
     const reservationCheckinRoute = url.pathname.match(/^\/api\/reservations\/([^/]+)\/check-in$/);
+    const reservationServiceRoute = url.pathname.match(/^\/api\/reservations\/([^/]+)\/service-access$/);
     if (req.method === 'GET' && reservationRoute) {
-      const reservation = readStore().reservations.find(row => row.id === decodeURIComponent(reservationRoute[1]));
+      const store = readStore();
+      const reservation = store.reservations.find(row => row.id === decodeURIComponent(reservationRoute[1]));
       if (!reservation) return sendJson(res, 404, { error: 'Không tìm thấy mã đặt phòng.' });
       const labels = { pending: 'Đang chờ lễ tân xác nhận', confirmed: 'Đã được lễ tân xác nhận', checked_in: 'Đã nhận phòng', completed: 'Đã hoàn tất lưu trú', rejected: 'Yêu cầu bị từ chối', cancelled: 'Yêu cầu đã hủy' };
       const status = String(reservation.status).toLowerCase();
       const statusLabel = labels[status] || reservation.status;
-      if (canAccess(getRole(req), ['receptionist'])) return sendJson(res, 200, { reservation: { ...reservation, status: status.toUpperCase(), statusLabel } });
+      const room = activeReservationRoom(store, reservation);
+      const serviceAccessAvailable = Boolean(room);
+      if (canAccess(getRole(req), ['receptionist'])) {
+        const { serviceUrl, ...details } = reservation;
+        return sendJson(res, 200, { reservation: {
+          ...details, status: status.toUpperCase(), statusLabel, serviceAccessAvailable,
+          ...(room ? { serviceUrl: roomServiceUrl(room) } : {})
+        } });
+      }
       const { id, roomType, roomTypeLabel, checkIn, checkOut, createdAt, checkedInAt, checkedOutAt } = reservation;
-      return sendJson(res, 200, { reservation: { id, status: reservation.status, statusLabel, roomType, roomTypeLabel, checkIn, checkOut, createdAt, checkedInAt, checkedOutAt } });
+      return sendJson(res, 200, { reservation: { id, status: reservation.status, statusLabel, roomType, roomTypeLabel, checkIn, checkOut, createdAt, checkedInAt, checkedOutAt, serviceAccessAvailable } });
+    }
+    if (req.method === 'POST' && reservationServiceRoute) {
+      const body = await readBody(req);
+      const store = readStore();
+      const reservation = store.reservations.find(row => row.id === decodeURIComponent(reservationServiceRoute[1]));
+      if (!reservation) return sendJson(res, 404, { error: 'Không tìm thấy mã đặt phòng.' });
+      const room = activeReservationRoom(store, reservation);
+      if (!room) return sendJson(res, 409, { error: 'Đặt phòng này chưa nhận phòng hoặc lượt lưu trú đã kết thúc.' });
+      const pin = String(body.pin || '').trim();
+      if (!/^\d{4}$/.test(pin)) return sendJson(res, 400, { error: 'Nhập mã PIN 4 số do lễ tân cung cấp.' });
+      const failure = verifyRoomAccess(req, room, { pin });
+      if (failure) return sendJson(res, failure.status, { error: failure.error });
+      return sendJson(res, 200, { serviceUrl: roomServiceUrl(room) });
     }
     if (req.method === 'POST' && reservationCheckinRoute) {
       if (!canAccess(getRole(req), ['receptionist'])) return sendJson(res, getRole(req) ? 403 : 401, { error: 'Chỉ lễ tân hoặc quản lý được làm thủ tục Check-in.' });
@@ -690,7 +734,8 @@ const server = http.createServer(async (req, res) => {
       beginStay(room, reservation.guestName, reservation.phone, reservation.checkOut, reservation, now);
       writeStore(store);
       broadcastFolio();
-      return sendJson(res, 200, { reservation, room, serviceUrl: reservation.serviceUrl });
+      const serviceUrl = roomServiceUrl(room);
+      return sendJson(res, 200, { reservation: { ...reservation, serviceUrl }, room, serviceUrl });
     }
     if (req.method === 'PATCH' && reservationRoute) {
       if (!canAccess(getRole(req), ['receptionist'])) return sendJson(res, getRole(req) ? 403 : 401, { error: 'Chỉ tiếp tân hoặc quản lý được cập nhật đặt phòng.' });

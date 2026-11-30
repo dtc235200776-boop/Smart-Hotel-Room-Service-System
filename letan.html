@@ -60,6 +60,13 @@
     .guest-qr-backdrop { position:fixed; inset:0; z-index:10000; display:grid; place-items:center; padding:18px; background:#172235b8; }
     .guest-qr-backdrop[hidden] { display:none !important; }
     #vietqrBackdrop { z-index: 11100; }
+    .checkout-transfer { margin:12px 0; padding:12px; border:1px solid #dfd0bd; border-radius:10px; background:#fffcf7; }
+    .checkout-transfer p { margin:0; color:#70553a; }
+    .checkout-transfer-details { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin-top:10px; }
+    .checkout-transfer img { width:168px; height:auto; max-width:100%; background:#fff; }
+    .checkout-transfer dl { flex:1 1 170px; min-width:0; margin:0; font-size:13px; }
+    .checkout-transfer dt { color:#70553a; font-weight:700; }
+    .checkout-transfer dd { margin:2px 0 8px; overflow-wrap:anywhere; }
     .guest-qr-dialog { width:min(420px,100%); padding:22px; border-radius:18px; background:#fff; text-align:center; box-shadow:0 24px 80px #0005; }
     .guest-qr-dialog h2 { margin:0 0 6px; color:#4c3828; }.guest-qr-dialog p { margin:0 0 14px; color:#64748b; font-size:13px; }
     .guest-qr-dialog img { width:min(260px,75vw); height:auto; aspect-ratio:1; border:1px solid #e2e8f0; border-radius:12px; background:#fff; }
@@ -418,7 +425,7 @@
   <!-- Modal Hóa đơn Quyết toán Check-out Tổng hợp (Phòng + Dịch vụ + VietQR) -->
   <div id="checkoutFolioBackdrop" class="booking-confirm-backdrop" hidden>
     <section class="booking-confirm-card" role="dialog" aria-modal="true" aria-labelledby="checkoutFolioTitle" style="max-width: 540px;">
-      <h2 id="checkoutFolioTitle">Quyết toán trả phòng (Check-out)</h2>
+      <h2 id="checkoutFolioTitle">Quyết toán &amp; Trả phòng</h2>
       <p>Tiền phòng và dịch vụ của lượt lưu trú. Thời gian hiển thị theo giờ Việt Nam.</p>
       <div id="checkoutFolioDetails"></div>
       <div class="booking-confirm-actions" style="margin-top: 14px; display:flex; flex-wrap:wrap; gap:8px;">
@@ -458,6 +465,6 @@
   <script src="folio-ui.js"></script>
   <script src="room-profile.js"></script>
   <script src="payment-qr.js"></script>
-  <script src="letan.js?v=folio"></script>
+  <script src="letan.js?v=checkout-vietqr"></script>
 </body>
 </html>
